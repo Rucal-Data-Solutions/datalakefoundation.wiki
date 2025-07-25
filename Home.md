@@ -9,22 +9,22 @@ Datalake Foundation acts as a *foundation layer* between the raw **bronze** stor
 ## Quick Navigation
 
 ### Getting Started
-- [Installation Guide](Installation-Guide.md) - Prerequisites, installation steps, and deployment
+- [Installation Guide](Installation-Guide) - Prerequisites, installation steps, and deployment
 - [Quick Start](Quick-Start.md) - Get up and running quickly
 
 ### Core Concepts
-- [Processing Strategies](Processing-Strategies.md) - Full, Merge, and Historic processing modes
-- [Metadata Management](Metadata-Management.md) - JSON and SQL Server metadata configuration
-- [Folder Structure](Folder-Structure.md) - Bronze and Silver layer organization
+- [Processing Strategies](Processing-Strategies) - Full, Merge, and Historic processing modes
+- [Metadata Management](Metadata-Management) - JSON and SQL Server metadata configuration
+- [Folder Structure](Folder-Structure) - Bronze and Silver layer organization
 
 ### Configuration & Administration
-- [Configuration Reference](Configuration-Reference.md) - Detailed configuration options
-- [Transformations and System Columns](Transformations.md) - Data transformation capabilities
-- [Migration Guide](Migration-Guide.md) - Scala 2.13 migration information
+- [Configuration Reference](Configuration-Reference) - Detailed configuration options
+- [Transformations and System Columns](Transformations) - Data transformation capabilities
+- [Migration Guide](Migration-Guide) - Scala 2.13 migration information
 
 ### Advanced Topics
-- [Data Factory Integration](Data-Factory-Integration.md) - Azure Data Factory item generator
-- [API Reference](API-Reference.md) - Detailed API documentation
+- [Data Factory Integration](Data-Factory-Integration) - Azure Data Factory item generator
+- [API Reference](API-Reference) - Detailed API documentation
 
 ## Key Features
 
