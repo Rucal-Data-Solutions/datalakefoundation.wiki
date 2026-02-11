@@ -1,155 +1,305 @@
 # Processing Strategies
 
-At the heart of Datalake Foundation is the `Processing` class (in `datalake.processing`). You instantiate it with an `Entity` (from metadata) and a **slice** file name, then call `Process()`.
+Datalake Foundation provides three processing strategies for moving data from bronze to silver layer. This document explains each strategy, when to use it, and how it behaves.
 
-The processing strategy is automatically chosen based on the entity metadata configuration. The examples below show explicit strategy selection for illustration; normally you would call `processing.Process()` without parameters.
+## Overview
 
-## Available Strategies
+| Strategy | Use Case | Behavior |
+|----------|----------|----------|
+| **Full** | Initial loads, complete refreshes | Overwrites silver table with partition pruning |
+| **Merge** | Incremental delta processing | Upserts based on primary key and source hash |
+| **Historic** | SCD Type 2 tracking | Maintains version history with temporal columns |
 
-Datalake Foundation supports three main processing strategies:
+## Common Processing Pipeline
 
-1. **Full** - Complete data replacement
-2. **Merge** - Incremental delta processing with upserts
-3. **Historic** - SCD Type 2 with full history tracking
+All strategies share a common transformation pipeline before writing:
 
-## 1. Full Load Processing
+1. **Inject transformations** - Apply custom expressions from entity config
+2. **Add calculated columns** - Create derived columns with expressions
+3. **Compute source hash** - SHA-256 of all columns for change detection
+4. **Add temporal columns** - ValidFrom, ValidTo, IsCurrent (Historic only)
+5. **Add filename column** - Track source slice file
+6. **Generate primary key** - Hash of business key columns
+7. **Cast columns** - Convert to target data types
+8. **Rename columns** - Apply column name mappings
+9. **Add deleted flag** - Soft-delete tracking column
+10. **Add lastSeen timestamp** - Track when record was last processed
+11. **Normalize column names** - Standardize naming format
+12. **Cache DataFrame** - Cache the result for reuse during processing
 
-**Full** processing is used for initial loads or complete data refreshes. It performs an **overwrite** operation into the Silver table using dynamic partition mode.
+## Full Strategy
 
-### Usage Example
+The simplest strategy - performs a complete overwrite of the silver table.
+
+### Configuration
+
+```json
+{
+  "id": 1,
+  "name": "reference_data",
+  "processtype": "full",
+  ...
+}
+```
+
+### Behavior
+
+1. Reads the source parquet slice from bronze layer
+2. Applies the transformation pipeline
+3. Writes to silver using `SaveMode.Overwrite`
+4. Uses dynamic partition overwrite mode (only replaces partitions present in source)
+
+### When to Use
+
+- Initial data loads
+- Reference/dimension tables that are small and fully refreshed
+- Recovery scenarios requiring complete reload
+- Tables without incremental change tracking
+
+### Code Flow
+
 ```scala
-val entity = metadata.getEntity(42)
 val processing = new Processing(entity, "2025-07-01-slice.parquet")
 processing.Process(Full)
+// or
+processing.Process() // Uses entity's configured processtype
 ```
 
-### Characteristics
-- Completely replaces existing data in the target table
-- Uses dynamic partitioning for efficient overwrites
-- Ideal for reference data or complete refreshes
-- No dependency on existing table structure
+### Partition Handling
 
-## 2. Merge (Delta) Processing
+With dynamic partition overwrite mode, only partitions present in the source slice are replaced:
 
-**Merge** processing supports incremental data updates and executes a Delta Lake **MERGE** operation into the existing Silver table.
+```
+Source slice contains: year=2024, year=2025
+Silver table has: year=2023, year=2024, year=2025
 
-### Usage Example
-```scala
-val entity = metadata.getEntity(42)
-val processing = new Processing(entity, "2025-07-01-slice.parquet")
-processing.Process(Merge)
+Result: year=2024 and year=2025 are replaced
+        year=2023 is preserved
 ```
 
-### Behavior Details
-- **Fallback**: Automatically falls back to Full load when the Silver table doesn't exist
-- **Partition filtering**: Optionally filters on partition values present in the slice to limit merge scope
-- **Schema monitoring**: Logs warnings when schema drifts are detected
-- **Upsert logic**: Based on computed primary key and source hash
+## Merge Strategy
 
-### Merge Logic
-The merge operation follows this logic based on primary key matching and source hash comparison:
+Incremental processing using Delta Lake MERGE operations. Handles inserts, updates, and soft deletes.
+
+### Configuration
+
+```json
+{
+  "id": 2,
+  "name": "transactions",
+  "processtype": "merge",
+  "watermark": [
+    {
+      "column_name": "ModifiedDate",
+      "operation": "and",
+      "expression": "'${last_value}'"
+    }
+  ],
+  ...
+}
+```
+
+### Behavior
+
+1. **First run**: Falls back to Full strategy (no existing table to merge into)
+2. **Subsequent runs**:
+   - Matches records by primary key
+   - Applies partition filters to limit merge scope
+   - Executes merge with these rules:
 
 | Condition | Action |
 |-----------|--------|
-| Source row marked as deleted | Update target row to deleted status |
-| Different source hash | Update all columns with new values |
-| Identical hash | Update only `lastSeen` timestamp |
-| No primary key match | Insert new row |
+| Source `deleted = true` | Update target's `deleted` flag and `lastSeen` |
+| Source hash ≠ Target hash | Update all columns |
+| Source hash = Target hash | Update only `lastSeen` |
+| No match in target | Insert new record |
 
-## 3. Historic (SCD Type 2) Processing
+### When to Use
 
-**Historic** processing implements Slowly Changing Dimension (SCD) Type 2 methodology. It maintains complete history by keeping previous versions and tracking validity periods.
+- Large tables with incremental changes
+- Systems that provide change data capture (CDC)
+- Tables where you need upsert semantics
+- When you want soft-delete support
 
-### Usage Example
-```scala
-val entity = metadata.getEntity(42)
-val processing = new Processing(entity, "2025-07-01-slice.parquet")
-processing.Process(Historic)
+### Metrics
+
+Metrics are reported for incremental runs. On first run, processing diverts to the Full strategy.
+
+After processing, the strategy logs detailed metrics:
+
+| Metric | Description |
+|--------|-------------|
+| **recordsInSlice** | Total records in the source slice |
+| **inserted** | New records added (no matching primary key in target) |
+| **updated** | All matched records, including both data changes and lastSeen-only touches |
+| **deleted** | Source records that arrived with the deleted flag set to true. This is a source-side metric and does not include records removed via [delete inference](Delete-Inference) |
+
+The metric identity holds: **`inserted + updated + deleted = recordsInSlice`**
+
+> **Note: Breaking change from previous versions.**
+> Earlier versions reported separate `updated` (source hash changed) and `touched` (source hash unchanged, only lastSeen updated) metrics. These have been intentionally combined into a single `updated` metric to eliminate an expensive pre-merge join. The `touched` metric is always reported as 0 and should not be relied upon. If you have monitoring dashboards or alerting that depends on the old `updated` vs `touched` distinction, you must update them to use the combined `updated` metric. Users who need to distinguish real data changes from touch-only updates should compare source hashes independently.
+
+### Delete Inference
+
+When `delete_missing` is enabled, records in the target that are missing from the source (within the watermark window) are automatically soft-deleted. See [Delete Inference](Delete-Inference) for details.
+
+## Historic Strategy (SCD Type 2)
+
+Implements Slowly Changing Dimensions Type 2, maintaining a complete version history.
+
+### Configuration
+
+```json
+{
+  "id": 3,
+  "name": "customer",
+  "processtype": "historic",
+  ...
+}
 ```
 
-### Key Features
-- **History preservation**: Keeps all previous versions of records
-- **Validity tracking**: Uses `ValidFrom`, `ValidTo`, `IsCurrent` columns
-- **Change detection**: Based on `SourceHash` comparison
-- **Version management**: Properly closes old versions and creates new ones
+### System Columns
 
-### Processing Logic
-- **First run**: Defaults to Full load behavior
-- **Subsequent runs**: 
-  - Matches on primary key where `IsCurrent = true`
-  - For changed records: closes current version (`ValidTo` set, `IsCurrent = false`) and inserts new version
-  - New versions are appended to the Silver table
+The Historic strategy adds temporal tracking columns:
 
-### Historic Columns
-The following system columns are automatically managed:
+| Column | Type | Description |
+|--------|------|-------------|
+| `{prefix}ValidFrom` | Timestamp | When this version became active |
+| `{prefix}ValidTo` | Timestamp | When this version was superseded (null = current) |
+| `{prefix}IsCurrent` | Boolean | Whether this is the current version |
+| `{prefix}SourceHash` | String | Hash for change detection |
 
-| Column | Purpose |
-|--------|---------|
-| `ValidFrom` | Start date/time for this record version |
-| `ValidTo` | End date/time for this record version (NULL for current) |
-| `IsCurrent` | Boolean flag indicating if this is the current version |
-| `SourceHash` | Hash of all source columns for change detection |
+### Behavior
+
+1. **First run**: Falls back to Full strategy
+2. **Subsequent runs**:
+   - Matches on primary key WHERE `IsCurrent = true`
+   - When source hash differs from target:
+     - Close current version: Set `ValidTo` and `IsCurrent = false`
+     - Insert new version with updated values
+   - New records (no PK match) are inserted directly
+
+### Version Lifecycle
+
+```
+Initial load:
+  Customer 123: {data_v1, ValidFrom=2024-01-01, ValidTo=null, IsCurrent=true}
+
+Update received:
+  Customer 123: {data_v2, ...}
+
+After processing:
+  Customer 123: {data_v1, ValidFrom=2024-01-01, ValidTo=2024-06-15, IsCurrent=false}
+  Customer 123: {data_v2, ValidFrom=2024-06-15, ValidTo=null, IsCurrent=true}
+```
+
+### When to Use
+
+- Dimension tables requiring audit trail
+- Regulatory/compliance requirements for history
+- Analytics needing point-in-time snapshots
+- Master data where changes must be tracked
+
+### Metrics
+
+Metrics are reported for incremental runs. On first run, processing diverts to the Full strategy.
+
+After processing, the strategy logs detailed metrics:
+
+| Metric | Description |
+|--------|-------------|
+| **recordsInSlice** | Total records in the source slice |
+| **inserted** | New records with no matching primary key in the target |
+| **updated** | Records where the source hash differs from the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. The `updated` count directly equals the number of new historical versions created in this processing run. |
+| **unchanged** | Records that matched a current target record with the same hash. No new version is created. |
+| **deleted** | Target records removed via [delete inference](Delete-Inference) (not matched by source). This is a target-side metric from the Delta merge operation and is not included in the source-side identity. |
+
+Source-side identity: **`inserted + updated + unchanged = recordsInSlice`**
+
+> **Note:** The `deleted` metric has different semantics between Merge and Historic strategies. In Merge, `deleted` counts source records arriving with the deleted flag (source-side). In Historic, `deleted` counts target records removed via delete inference (target-side). These values are not directly comparable. Unlike Merge metrics, Historic metrics also include an `unchanged` count for records that matched but did not require a new version.
+
+### Querying Historic Data
+
+```sql
+-- Current state
+SELECT * FROM silver.customer WHERE dlf_IsCurrent = true
+
+-- Point-in-time snapshot
+SELECT * FROM silver.customer
+WHERE dlf_ValidFrom <= '2024-03-15'
+  AND (dlf_ValidTo > '2024-03-15' OR dlf_ValidTo IS NULL)
+
+-- Full history for a customer
+SELECT * FROM silver.customer
+WHERE customer_id = 123
+ORDER BY dlf_ValidFrom
+```
 
 ## Processing Time Override
 
-All processing strategies support an optional `processing.time` parameter to override the default processing timestamp.
+All strategies accept an optional processing time parameter. This controls the timestamp used for temporal columns.
 
-### Usage Example
+### Usage
+
 ```scala
 val options = Map("processing.time" -> "2025-05-05T12:00:00")
-val processing = new Processing(entity, "2025-04-30-slice.parquet", options)
-processing.Process(Historic)
-```
-
-### Important Notes
-- **Format**: Accepts ISO-8601 formatted timestamps
-- **Default**: Current system time when not specified
-- **Validation**: Invalid timestamps are logged and default to current time
-- **Warning**: The library does not validate temporal succession; providing an earlier `processing.time` than previously processed data can result in inconsistent `ValidFrom/ValidTo` ranges
-
-## Strategy Selection
-
-The processing strategy is typically defined in the entity metadata configuration. However, you can override it programmatically when needed:
-
-```scala
-// Use metadata-defined strategy
+val processing = new Processing(entity, "slice.parquet", options)
 processing.Process()
-
-// Override with specific strategy
-processing.Process(Full)
-processing.Process(Merge)
-processing.Process(Historic)
 ```
 
-## Best Practices
+### Behavior
 
-### When to Use Each Strategy
+- If not specified, uses current system time
+- Must be ISO-8601 format
+- Invalid timestamps log a warning and fall back to current time
 
-**Full Load**
-- Reference/lookup tables
-- Small datasets that change completely
-- Initial data migrations
-- Data quality corrections requiring complete refresh
+### Caution
 
-**Merge Processing**
-- Transactional data with updates and deletes
-- Large datasets with incremental changes
-- Real-time or near-real-time processing
-- When you need current state only
+The library does not validate temporal succession. Providing an earlier `processing.time` than previously processed data can result in inconsistent `ValidFrom/ValidTo` ranges in Historic mode.
 
-**Historic Processing**
-- Audit requirements demanding full history
-- Slowly changing dimensions
-- Regulatory compliance scenarios
-- Analytics requiring point-in-time analysis
+## Choosing a Strategy
 
-### Performance Considerations
-- **Partitioning**: Ensure proper partitioning strategy for your data volume
-- **Merge scope**: Use partition filtering in Merge processing for large tables
-- **Historic growth**: Monitor table growth with Historic processing
-- **Checkpointing**: Regular checkpointing for long-running processes
+```
+                    ┌─────────────────────────────┐
+                    │   Do you need version       │
+                    │   history (SCD Type 2)?     │
+                    └─────────────┬───────────────┘
+                                  │
+                    ┌─────────────┴───────────────┐
+                    ▼                             ▼
+                   Yes                           No
+                    │                             │
+                    ▼                             ▼
+               Historic              ┌────────────────────────┐
+                                     │  Is data incrementally │
+                                     │  changing?             │
+                                     └───────────┬────────────┘
+                                                 │
+                                    ┌────────────┴────────────┐
+                                    ▼                         ▼
+                                   Yes                       No
+                                    │                         │
+                                    ▼                         ▼
+                                 Merge                      Full
+```
 
-## Related Topics
-- [Metadata Management](Metadata-Management.md) - Configuring processing strategies in metadata
-- [Transformations](Transformations.md) - Understanding data transformations applied during processing
-- [Configuration Reference](Configuration-Reference.md) - Detailed configuration options
+## Error Handling
+
+### Duplicate Business Keys
+
+If the source slice contains duplicate business keys, processing fails with `DuplicateBusinesskeyException`. This prevents data quality issues in the silver layer.
+
+### Schema Drift
+
+All strategies detect schema differences between source and target:
+- Column additions are logged as warnings
+- Column removals are logged as warnings
+- Type mismatches are logged as warnings
+
+Processing continues with the current source schema.
+
+## See Also
+
+- [Entity Configuration](Entity-Configuration)
+- [Watermarks](Watermarks)
+- [Delete Inference](Delete-Inference)

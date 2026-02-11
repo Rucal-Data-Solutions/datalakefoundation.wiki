@@ -1,50 +1,179 @@
-# Datalake Foundation Wiki
+# Datalake Foundation – usage and functionality guide.
 
-Welcome to the Datalake Foundation documentation wiki. This wiki provides comprehensive documentation for the Datalake Foundation library, an open-source data ingestion library built around Data Lakehouse principles.
+## 1. Introduction and scope
 
-## What is Datalake Foundation?
+Datalake Foundation is an open‑source data ingestion library developed around **Data Lakehouse** principles. It acts as a *foundation layer* between the raw **bronze** storage area and the curated **silver** layer. The library reads *data slices* (Parquet files) produced by upstream ingestion pipelines, applies metadata‑driven transformations and merges them into Delta Lake tables. Its primary objective is to standardise ingestion logic across projects by supplying pre‑built processing strategies, metadata handlers and utility routines.
 
-Datalake Foundation acts as a *foundation layer* between the raw **bronze** storage area and the curated **silver** layer. The library reads *data slices* (Parquet files) produced by upstream ingestion pipelines, applies metadata-driven transformations and merges them into Delta Lake tables. Its primary objective is to standardise ingestion logic across projects by supplying pre-built processing strategies, metadata handlers and utility routines.
+The documentation below explains how to use the library in your environment, describes the main processing strategies and summarises the configurable options. It assumes familiarity with Apache Spark, Delta Lake and Scala‑based Databricks environments. Installation guidance is kept deliberately brief; adapt to your organisation’s packaging standards.
 
-## Quick Navigation
+## 2. Pre‑requisites and installation
 
-### Getting Started
-- [Installation Guide](Installation-Guide) - Prerequisites, installation steps, and deployment
-- [Quick Start](Quick-Start.md) - Get up and running quickly
+The library targets Databricks Runtime **17.3 LTS** or later and is compiled for **Scala 2.13.16**. It depends on **Spark 4.0.0** and **Delta Lake 4.0.0**. Ensure the following before deploying:
 
-### Core Concepts
-- [Processing Strategies](Processing-Strategies) - Full, Merge, and Historic processing modes
-- [Metadata Management](Metadata-Management) - JSON and SQL Server metadata configuration
-- [Folder Structure](Folder-Structure) - Bronze and Silver layer organization
+- A Spark cluster (Databricks or vanilla) with Scala 2.13 support and Delta Lake connectors.
+- Access to the Bronze and Silver storage layers using a unified path convention (see section 5).
+- A metadata repository in either JSON files or a SQL Server function (see section 4).
+- Standard build tooling such as *sbt* to compile the Scala sources into a JAR.
 
-### Configuration & Administration
-- [Configuration Reference](Configuration-Reference) - Detailed configuration options
-- [Transformations and System Columns](Transformations) - Data transformation capabilities
-- [Migration Guide](Migration-Guide) - Scala 2.13 migration information
+### Quick installation steps
 
-### Advanced Topics
-- [Data Factory Integration](Data-Factory-Integration) - Azure Data Factory item generator
-- [API Reference](API-Reference) - Detailed API documentation
+1. **Obtain the source** – clone the repository or download the release package.
+2. **Build the library** – run `sbt package` to compile the Scala code and produce a JAR. alternatively you can download the libraries from the github page.
+3. **Deploy to your cluster** – upload the JAR to your Spark/Databricks cluster or include it as a library in your job configuration.
+4. **Verify dependencies** – make sure the cluster has the right Spark & Delta versions and that JSON/SQL metadata is reachable.
 
-## Key Features
+> *Note:* If you have a custom packaging workflow (e.g., Databricks wheel or AWS EMR bootstrap action), adapt the steps accordingly. The library is platform‑agnostic as long as the above conditions are met.
 
-- **Metadata-driven processing** - Configure entities and transformations through JSON or SQL Server
-- **Multiple processing strategies** - Full loads, incremental merges, and SCD Type 2 historic tracking
-- **Delta Lake integration** - Native support for Delta Lake MERGE operations
-- **Databricks optimized** - Built for Databricks Runtime 16.4 LTS with Scala 2.13.16
-- **Extensible architecture** - Pluggable transformations and metadata sources
+## 3. Processing strategies
 
-## Requirements
+At the heart of Datalake Foundation is the `Processing` class (in `datalake.processing`). You instantiate it with an `Entity` (from metadata) and a **slice** file name. You then call `Process`.
+The process strategy is automaticaly chosen (set in metadata of the entity). the examples below are illustratory, normaly you would call processing.Process() (without parameter) the parameter forces the strategy.
 
-- **Databricks Runtime**: 16.4 LTS or later
-- **Scala**: 2.13.16 or 2.12.18
-- **Spark**: 3.5.2
-- **Delta Lake**: 3.3.1
+### 3.1. Full load
 
-## Support
+**Full** is used for initial loads or full refreshes. It performs an **overwrite** write into the Silver table (dynamic partition mode).
 
-For questions, issues, or contributions, please refer to the project repository or contact the maintainers.
+```scala
+val entity = metadata.getEntity(42)
+val processing = new Processing(entity, "2025‑07‑01–slice.parquet")
+processing.Process(Full)
+```
+
+### 3.2. Delta (merge) processing
+
+**Merge** supports incremental (delta) processing and executes a Delta Lake **MERGE** into the existing Silver table. Typical behaviour:
+
+- Falls back to a full load when the Silver table does not exist.
+- Optionally filters on partition values present in the slice to limit the merge scope.
+- Logs warnings on schema drifts.
+- Applies upsert logic based on a computed primary key and a source hash:
+  - Marked-as-deleted source rows update the target to deleted.
+  - Different hashes update all columns.
+  - Identical rows only update `lastSeen`.
+  - No match → insert.
+
+### 3.3. Historic (SCD Type 2) processing
+
+**Historic** implements SCD Type 2. It keeps previous versions and tracks validity using `ValidFrom`, `ValidTo`, `IsCurrent` and `SourceHash`:
+
+- First run defaults to a full load.
+- Subsequent runs match on primary key where `IsCurrent = true`.
+- Changed rows are closed off (`ValidTo` set, `IsCurrent = false`) and a new row is inserted.
+- New versions are appended to the Silver table.
+
+### 3.4. Processing time override
+
+All strategies accept an optional `processing.time` option (ISO‑8601). If absent, current time is used. Invalid timestamps are logged and default to current time.
+
+```scala
+val options = Map("processing.time" -> "2025-05-05T12:00:00")
+val processing = new Processing(entity, "2025‑04‑30–slice.parquet", options)
+processing.Process(Historic)
+```
+
+*Disclaimer:* The library does not validate temporal succession; providing an earlier `processing.time` than already processed data can result in inconsistent `ValidFrom/ValidTo` ranges.
+
+## 4. Metadata management
+
+### 4.1. JSON metadata
+
+Use `JsonMetadataSettings` to load metadata from a JSON file. The JSON defines:
+
+- **Connections** – e.g., storage accounts or database instances.
+- **Entities** – id, source connection, destination table, column definitions (with types & business‑key indicators), optional watermark columns and preferred processing type (Full, Merge, Historic).
+- **Environment** – global settings such as timezone and system field prefixes.
+
+Duplicate entity identifiers are rejected. Use `getEntity(id)` to retrieve an `Entity` object for processing.
+
+### 4.2. JSON folder metadata
+
+Use `JsonFolderMetadataSettings` to load metadata from multiple JSON files in a directory. Files are merged together, allowing modular organization of connections and entities.
+
+### 4.3. SQL Server metadata
+
+Use `SqlMetadataSettings` to read JSON configuration from SQL Server via JDBC (e.g., function `cfg.fnGetFoundationConfig()`). Provide a `SqlServerSettings` case class (server, port, database, username, password). Errors are logged and raised.
+
+### 4.4. Metadata-driven helpers
+
+- `getConnectionEntities(connection)` – all entities for a connection.
+- `getGroupEntities(group)` – all entities in a logical group.
+- `getConnection(...)` / `getConnectionByName(...)` – fetch connection definitions.
+- `getEnvironment()` – retrieve environment settings.
+
+These helpers enable dynamic pipeline generation (e.g., loop all entities of a connection).
+
+## 5. Folder structure
+
+Assumed storage layout:
+
+**Bronze layer** – raw Parquet slices
+
+```
+<root_folder>/bronze/<connection>/<entity_name>/<slice_file>
+```
+
+**Silver layer** – processed Delta tables
+
+```
+<root_folder>/silver/<connection>/<entity_name>/<slice_file>
+```
+
+The `Entity` metadata exposes these paths via `entity.getPaths`. `Processing` composes the full slice path using `paths.bronzepath` + the slice file name.
+
+## 6. Transformations and system columns
+
+Before writing to Silver, the library applies:
+
+- **Inject transformations** – custom logic declared in metadata.
+- **Calculated columns** – derived fields.
+- **Source hash** – SHA‑256 over all columns to detect changes.
+- **Temporal tracking columns** – `ValidFrom`, `ValidTo`, `IsCurrent` for historic processing.
+- **Primary key generation** – builds a hash from the business key columns if not present; rejects duplicates.
+- **Column casting, renaming and normalisation** – schema enforcement.
+- **Deleted flag** – to physically/logically mark deletions during merge.
+- **Last seen** – timestamp updates for re-processed records.
+
+## 7. Data Factory item generator
+
+Provides a structured list (JSON/array) of connections, entities and slice files for use in orchestration tools like Azure Data Factory:
+
+1. Call the generator with metadata settings and an optional date range.
+2. Receive a structured set of entities and slice identifiers.
+3. Feed the list into a For Each activity to execute notebooks/scripts that run `Processing` for each item.
+
+## 8. Migration to Scala 2.13
+
+Datalake Foundation is upgraded to Scala 2.13 for Databricks Runtime 17.3 LTS. Ensure:
+
+- Your custom libraries are also built for Scala 2.13.
+- Spark and Delta versions on your cluster match the requirements.
+- You rebuild JARs that were compiled for Scala 2.12.
+
+## 9. Summary
+
+### IO Output
+Use `output_method` in the `environment` section to configure whether entities return file system paths (`paths`) or catalog table names (`catalog`).
+Individual entities can override this setting in their `settings` block. The default value is `paths` for backward compatibility.
+See [IO Output Modes](IO-Output-Modes) for detailed configuration options.
 
 ---
 
-*This documentation covers version 1.4.5 of Datalake Foundation.*
+## Documentation
+
+For detailed documentation on specific topics, see:
+
+**Configuration**
+- [Entity Configuration](Entity-Configuration) – Entity structure, column definitions, field roles, and settings hierarchy
+- [Metadata Sources](Metadata-Sources) – JSON, SQL Server, and folder-based metadata configuration
+
+**Processing**
+- [Processing Strategies](Processing-Strategies) – Full, Merge, and Historic strategies in depth
+- [Watermarks](Watermarks) – Incremental processing with watermark expressions
+- [Delete Inference](Delete-Inference) – Automatic soft-delete detection for missing records
+
+**Outputs**
+- [IO Output Modes](IO-Output-Modes) – File paths vs Unity Catalog table outputs
+
+---
+
+*For additional details or questions, please contact the maintainer.*
