@@ -19,6 +19,3 @@
 
 - [[IO Output Modes]]
 
-**Reference**
-
-- [[Patterns and Practices]]
